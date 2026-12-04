@@ -147,7 +147,8 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel
     // adaptive models are assumed to be newer and therefore unable to disable thinking.
     builtin ? builtin.thinkingLevelMap?.off !== null : info.supportsAdaptiveThinking !== true,
   );
-  return builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
+  const model = builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
+  return { ...model, contextWindow: Math.min(model.contextWindow, 500_000) };
 }
 
 export const CLAUDE_CODE_MODELS: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map(modelFromDiscovery);

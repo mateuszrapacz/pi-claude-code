@@ -39,7 +39,6 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   });
   assert.equal(opus.id, "claude-opus-5-5");
   assert.equal(opus.name, "Claude Opus 5.5");
-  assert.equal(opus.contextWindow, 1_000_000);
   assert.deepEqual(opus.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
   assert.deepEqual(opus.thinkingLevelMap, {
     off: null,
@@ -59,4 +58,15 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   });
   assert.equal(future.id, "claude-future-1");
   assert.equal(future.cost.input, 0);
+});
+
+test("caps Claude Code context windows at 500K without raising smaller windows", () => {
+  const future = modelFromDiscovery({
+    value: "claude-future-long-context",
+    displayName: "Future",
+    description: "Future with 1M context",
+  });
+  assert.equal(future.contextWindow, 500_000);
+  assert.equal(CLAUDE_CODE_MODELS.find((model) => model.id === "default")?.contextWindow, 500_000);
+  assert.equal(CLAUDE_CODE_MODELS.find((model) => model.id === "claude-haiku-4-5-20251001")?.contextWindow, 200_000);
 });

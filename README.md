@@ -62,6 +62,10 @@ logged in.
 
 ## Configuration
 
+In Pi, Claude Code context windows default to at most 500,000 tokens. Models
+with smaller windows keep their original limits. Pi's `models.json` can still
+override `contextWindow` per model. This does not change Claude Code's own limits.
+
 These environment variables are optional:
 
 - `PI_CLAUDE_CODE_COMMAND`: path or name of the Claude Code executable

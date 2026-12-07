@@ -62,7 +62,7 @@ logged in.
 
 ## Configuration
 
-In Pi, Claude Code context windows default to at most 500,000 tokens. Models
+In Pi, Claude Code context windows default to at most 500,000 tokens (Haiku 5.5: 300,000). Models
 with smaller windows keep their original limits. Pi's `models.json` can still
 override `contextWindow` per model. This does not change Claude Code's own limits.
 

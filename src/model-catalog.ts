@@ -86,6 +86,8 @@ const ALIASES: Record<string, string> = {
   fable: "claude-fable-5-1",
 };
 
+const CONTEXT_WINDOW_CAPS: Record<string, number> = { "claude-haiku-5-5": 300_000 };
+
 function withoutContextSuffix(model: string): string {
   return model.replace(/\[1m\]$/u, "");
 }
@@ -148,7 +150,7 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel
     builtin ? builtin.thinkingLevelMap?.off !== null : info.supportsAdaptiveThinking !== true,
   );
   const model = builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
-  return { ...model, contextWindow: Math.min(model.contextWindow, 500_000) };
+  return { ...model, contextWindow: Math.min(model.contextWindow, CONTEXT_WINDOW_CAPS[id] ?? 500_000) };
 }
 
 export const CLAUDE_CODE_MODELS: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map(modelFromDiscovery);

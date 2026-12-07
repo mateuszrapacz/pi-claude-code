@@ -69,4 +69,6 @@ test("caps Claude Code context windows at 500K without raising smaller windows",
   assert.equal(future.contextWindow, 500_000);
   assert.equal(CLAUDE_CODE_MODELS.find((model) => model.id === "default")?.contextWindow, 500_000);
   assert.equal(CLAUDE_CODE_MODELS.find((model) => model.id === "claude-haiku-4-5-20251001")?.contextWindow, 200_000);
+  const haiku55 = modelFromDiscovery({ value: "claude-haiku-5-5", displayName: "Haiku", description: "Haiku 5.5" });
+  assert.equal(haiku55.contextWindow, 300_000);
 });

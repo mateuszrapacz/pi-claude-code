@@ -199,15 +199,21 @@ function imageBlock(block: ImageContent): Record<string, unknown> {
 }
 
 function userContent(content: string | (TextContent | ImageContent)[]): unknown[] {
-  if (typeof content === "string") return content ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
-  return content.map((block) =>
-    block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-  );
+  // Claude Code drops blank text blocks from user messages, so one kept here
+  // would have no counterpart in its request.
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
+  return content
+    .filter((block) => block.type !== "text" || block.text.trim())
+    .map((block) =>
+      block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
+    );
 }
 
 function toolResultContent(message: ToolResultMessage): string | unknown[] {
   const hasImages = message.content.some((block) => block.type === "image");
-  if (!hasImages) {
+  // Claude Code drops images from error results and merges their text, so a
+  // canonical copy with images could never be matched against its request.
+  if (!hasImages || message.isError) {
     return sanitizeSurrogates(
       message.content
         .filter((block): block is TextContent => block.type === "text")
@@ -273,6 +279,7 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
 
     let role: "user" | "assistant";
     let blocks: unknown[];
+    let model: string | undefined;
 
     if (message.role === "user") {
       role = "user";
@@ -280,6 +287,9 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
     } else if (message.role === "assistant") {
       role = "assistant";
       blocks = assistantContent(message);
+      // Claude Code strips signed thinking from replayed turns whose model it can't confirm.
+      // Prefer the model that answered: aliases like "default" can't be confirmed and may move.
+      model = message.responseModel ?? message.model;
     } else {
       role = "user";
       blocks = [
@@ -297,7 +307,7 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
     if (role === "user" && previous?.type === "user") {
       previous.message.content.push(...blocks);
     } else {
-      frames.push({ type: role, message: { role, content: blocks } });
+      frames.push({ type: role, message: { role, content: blocks, ...(model && { model }) } });
     }
   }
 

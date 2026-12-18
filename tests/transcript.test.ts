@@ -64,9 +64,79 @@ test("prepares replay frames and groups tool results", () => {
   assert.equal(frames.length, 3);
   assert.equal(frames[0]?.shouldQuery, false);
   assert.equal(frames[1]?.type, "assistant");
+  // Claude Code strips signed thinking from turns whose model it can't confirm.
+  assert.equal(frames[1]?.message.model, "sonnet");
+  // The model that answered wins over the alias the turn was requested with.
+  const answered = prepareFrames(messages.with(2, { ...assistant, model: "default", responseModel: "claude-opus-5-5" }));
+  assert.equal(answered[1]?.message.model, "claude-opus-5-5");
   assert.equal((frames[1]?.message.content[2] as { name: string }).name, `${TOOL_PREFIX}read`);
   assert.equal(frames[2]?.message.content.length, 2);
   assert.equal(frames[2]?.shouldQuery, undefined);
+});
+
+test("drops blank user text that Claude Code would remove from its request", () => {
+  const reply: AssistantMessage = {
+    role: "assistant",
+    api: "test",
+    provider: "other",
+    model: "other",
+    content: [{ type: "text", text: "reply" }],
+    usage,
+    stopReason: "stop",
+    timestamp: 1,
+  };
+  const messages: Message[] = [
+    // An image sent without a prompt.
+    { role: "user", content: [{ type: "text", text: "" }, { type: "image", mimeType: "image/png", data: "AA==" }], timestamp: 1 },
+    reply,
+    // An extension notification, then the bare user message that woke the agent.
+    { role: "user", content: [{ type: "text", text: "process exited" }], timestamp: 2 },
+    { role: "user", content: [{ type: "text", text: "" }], timestamp: 2 },
+    { role: "user", content: " \n", timestamp: 2 },
+    reply,
+    // Text with content keeps its own whitespace.
+    { role: "user", content: " continue\n", timestamp: 3 },
+  ];
+
+  assert.deepEqual(
+    prepareFrames(messages).map((frame) => frame.message.content),
+    [
+      [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }],
+      [{ type: "text", text: "reply" }],
+      [{ type: "text", text: "process exited" }],
+      [{ type: "text", text: "reply" }],
+      [{ type: "text", text: " continue\n" }],
+    ],
+  );
+});
+
+test("sends error tool results as text only because Claude Code drops their images", () => {
+  const image = { type: "image" as const, data: "shot", mimeType: "image/png" };
+  const call: AssistantMessage = {
+    role: "assistant",
+    api: "test",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [
+      { type: "toolCall", id: "t1", name: "codemode", arguments: {} },
+      { type: "toolCall", id: "t2", name: "codemode", arguments: {} },
+    ],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const result = (id: string, isError: boolean): Message => ({
+    role: "toolResult",
+    toolCallId: id,
+    toolName: "codemode",
+    content: [{ type: "text", text: "Output:" }, image, { type: "text", text: "Script error" }],
+    isError,
+    timestamp: 2,
+  });
+  const frames = prepareFrames([{ role: "user", content: "inspect", timestamp: 1 }, call, result("t1", true), result("t2", false)]);
+  const [failed, succeeded] = frames[2]!.message.content as Array<{ content: unknown; is_error: boolean }>;
+  assert.deepEqual(failed, { type: "tool_result", tool_use_id: "t1", content: "Output:\nScript error", is_error: true });
+  assert.equal((succeeded!.content as unknown[]).length, 3);
 });
 
 test("replays native signed blocks only while the visible projection is unchanged", () => {

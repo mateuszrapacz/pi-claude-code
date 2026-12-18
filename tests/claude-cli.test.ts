@@ -3,6 +3,7 @@ import * as http from "node:http";
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -12,9 +13,11 @@ import {
   getClaudeStatus,
   rewriteInitialRequest,
   runClaudeRequest,
+  writeFrame,
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { prepareFrames } from "../src/transcript.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -46,6 +49,17 @@ function rewrite(
 }
 
 const withoutMarkers = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (key, child) => (key === "cache_control" ? undefined : child)));
+
+/** Number of cache_control markers anywhere in a value. */
+const count = (value: unknown): number =>
+  Array.isArray(value)
+    ? value.reduce((sum: number, child) => sum + count(child), 0)
+    : value && typeof value === "object"
+      ? Object.entries(value).reduce(
+          (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : count(child)),
+          0,
+        )
+      : 0;
 
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
@@ -123,6 +137,17 @@ test("strips reminders when the first user message carries none (issue #27)", ()
   );
 });
 
+test("accepts a string first user message from a slash-like prompt", () => {
+  const prompt = "/tmp/photo.jpg what is this?";
+  const canonical = [
+    { role: "user", content: [text(prompt)] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "result" }] },
+  ];
+  const wire = [{ role: "user", content: prompt }, ...canonical.slice(1)];
+  assert.deepEqual(withoutMarkers(rewrite(wire, framesFor(canonical))), canonical);
+});
+
 test("strips reminder tails from tool results whatever their separator or subset", () => {
   const canonicalResult = { type: "tool_result", tool_use_id: "t1", content: "result" };
   const frames = framesFor([
@@ -178,6 +203,99 @@ test("strips reminder blocks from text-array tool results and keeps Claude Code'
   ]);
 });
 
+test("keeps an image sent with empty text, which Claude Code drops the text of", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "photo" } };
+  // Pi keeps the empty text block of an image-only message; Claude Code sends only the image.
+  const rewritten = rewrite(
+    [{ role: "user", content: [image, text(memory)] }],
+    framesFor([{ role: "user", content: [text(""), image] }]),
+  );
+  assert.deepEqual(rewritten[0]?.content, [image]);
+});
+
+test("keeps Pi's own image scale note exactly once in a tool result", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "resized" } };
+  const note = text("[Image: original 2400x1784, displayed at 2000x1487. Multiply coordinates by 1.20 to map to original image.]");
+  const result = [text("Script completed\nOutput:\n"), text("[Image saved to /tmp/shot.jpg (image/jpeg, 57.1KB)]"), image, note, text("<console_output>done</console_output>")];
+  const canonical = [
+    { role: "user", content: [text("inspect")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: result }] },
+  ];
+  const withReminder = structuredClone(canonical);
+  ((withReminder[2]!.content as Block[])[0]!.content as Block[]).push(text(`\n${account}`));
+  for (const wire of [structuredClone(canonical), withReminder]) {
+    const rewritten = rewrite(wire, framesFor(canonical));
+    assert.deepEqual(withoutMarkers(rewritten), canonical);
+    const content = (rewritten[2]?.content as Block[])[0]?.content as Block[];
+    assert.equal(content.filter((block) => block.text === note.text).length, 1);
+  }
+});
+
+test("combines removed images, Pi's scale note and an image without caption in one history", () => {
+  const image = (data: string): Block => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const note = text("[Image: original 2400x1784, displayed at 2000x1487. Multiply coordinates by 1.20 to map to original image.]");
+  const toolUse = (id: string): WireMessage => ({ role: "assistant", content: [{ type: "tool_use", id, name: "read", input: {} }] });
+  const canonical: WireMessage[] = [
+    { role: "user", content: [text("compare"), image("oldest")] },
+    toolUse("t1"),
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [image("shot"), note, text("done")] }] },
+    { role: "assistant", content: [text("ok")] },
+    { role: "user", content: [text(""), image("pasted")] },
+  ];
+  const wire = structuredClone(canonical);
+  wire[0]!.content = [text(memory), text("compare")];
+  wire[4]!.content = [image("pasted"), text(memory)];
+  const rewritten = rewrite(wire, framesFor(canonical));
+  assert.deepEqual(withoutMarkers(rewritten[0]?.content), [text("compare")]);
+  assert.deepEqual(withoutMarkers(rewritten[2]?.content), canonical[2]!.content);
+  assert.deepEqual(withoutMarkers(rewritten[4]?.content), [image("pasted")]);
+});
+
+test("keeps replaying a long session after Claude Code removes its oldest images", () => {
+  // Claude Code caps the images in one request. Past the cap it removes the
+  // oldest ones itself, so the request no longer holds every image Pi sent.
+  const removed =
+    "[media removed: request limit. You have already seen this, and what you concluded from it still stands. " +
+    "It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don't re-read them all.]";
+  const image = (data: string): Block => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const toolUse = (id: string): WireMessage => ({
+    role: "assistant",
+    content: [{ type: "tool_use", id, name: "read", input: {} }],
+  });
+  const frames = framesFor([
+    { role: "user", content: [image("pasted-old"), text("compare these"), image("pasted-new")] },
+    toolUse("t1"),
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [text("old screenshot"), image("old")] }] },
+    toolUse("t2"),
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: [text("new screenshot"), image("new")] }] },
+  ]);
+
+  const rewritten = rewrite(
+    [
+      // A removed image in the user's own message leaves nothing behind.
+      { role: "user", content: [text(memory), text("compare these"), image("pasted-new")] },
+      toolUse("t1"),
+      // Inside a tool result, a note takes the removed image's place.
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [text("old screenshot"), text(removed)] }] },
+      toolUse("t2"),
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: [text("new screenshot"), image("new")] }] },
+    ],
+    frames,
+  );
+
+  // The removal is Claude Code's call: sending the image back would only hit
+  // the same limit, so the request goes out as Claude Code trimmed it.
+  assert.deepEqual(rewritten[0]?.content, [text("compare these"), image("pasted-new")]);
+  assert.deepEqual(rewritten[2]?.content, [
+    { type: "tool_result", tool_use_id: "t1", content: [text("old screenshot"), text(removed)] },
+  ]);
+  // Images that still fit are untouched.
+  assert.deepEqual(rewritten[4]?.content, [
+    { type: "tool_result", tool_use_id: "t2", content: [text("new screenshot"), image("new")] },
+  ]);
+});
+
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {
   const canonical = [
     { role: "user", content: [text("<system-reminder>mine</system-reminder>"), text("inspect")] },
@@ -224,6 +342,58 @@ test("refuses requests that do not line up with Pi's history", () => {
       ),
     /lost a tool_result block in user message 1/,
   );
+});
+
+test("accepts a request from which Claude Code dropped blank user text", () => {
+  // An extension notification, then the empty user message that woke the agent.
+  const frames = prepareFrames([
+    { role: "user", content: [{ type: "text", text: "process exited" }], timestamp: 1 },
+    { role: "user", content: [{ type: "text", text: "" }], timestamp: 1 },
+  ]);
+  const wire = [{ role: "user", content: [text("process exited")] }];
+  assert.deepEqual(rewrite(wire, frames), wire);
+});
+
+test("lines up a failed tool result that had images with Claude Code's text-only copy", () => {
+  const image = { type: "image" as const, data: "shot", mimeType: "image/png" };
+  const frames = prepareFrames([
+    { role: "user", content: "inspect", timestamp: 1 },
+    {
+      role: "assistant",
+      api: "test",
+      provider: "claude-code",
+      model: "sonnet",
+      content: [{ type: "toolCall", id: "t1", name: "codemode", arguments: {} }],
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "toolUse",
+      timestamp: 2,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "t1",
+      toolName: "codemode",
+      content: [text("Script failed"), text("[Image saved to /tmp/shot.png]"), image, text("Script error: ENOENT")] as never,
+      isError: true,
+      timestamp: 3,
+    },
+  ]);
+  const failed = (frames[2]!.message.content as Block[])[0]!;
+  // Claude Code drops the images of an error result with array content and
+  // joins its text blocks into one; string content passes through unchanged.
+  const asSentByClaudeCode = (block: Block): Block => {
+    if (block.is_error !== true || !Array.isArray(block.content)) return block;
+    const content = block.content as Block[];
+    if (content.every((item) => item.type === "text")) return block;
+    const texts = content.filter((item) => item.type === "text").map((item) => item.text as string);
+    return { ...block, content: texts.length ? [text(texts.join("\n\n"))] : [] };
+  };
+  const wire = [
+    { role: "user", content: [text("inspect")] },
+    structuredClone(frames[1]!.message),
+    { role: "user", content: [asSentByClaudeCode(structuredClone(failed))] },
+  ];
+  assert.deepEqual(withoutMarkers(rewrite(wire, frames)[2]?.content), [failed]);
+  assert.equal(failed.content, "Script failed\n[Image saved to /tmp/shot.png]\nScript error: ENOENT");
 });
 
 test("injects native system history at assistant boundaries", () => {
@@ -314,19 +484,152 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
       [],
     ).toString("utf8"),
   );
-  const count = (value: unknown): number =>
-    Array.isArray(value)
-      ? value.reduce((sum: number, child) => sum + count(child), 0)
-      : value && typeof value === "object"
-        ? Object.entries(value).reduce(
-            (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : count(child)),
-            0,
-          )
-        : 0;
   assert.ok(count(rewritten) <= 4, `found ${count(rewritten)} cache_control markers`);
   const final = rewritten.messages.at(-1).content as Array<Record<string, unknown>>;
   assert.equal(final[0]?.cache_control, undefined);
   assert.deepEqual(final.at(-1)?.cache_control, marker);
+});
+
+type WirePayload = { tools?: Block[]; system?: Block[]; messages: WireMessage[] };
+
+function rewritePayload(
+  body: WirePayload,
+  frames: NativeFrame[],
+  initialSystemMessages?: unknown[],
+  injections?: Parameters<typeof rewriteInitialRequest>[3],
+): WirePayload {
+  const output = rewriteInitialRequest(Buffer.from(JSON.stringify(body)), frames, initialSystemMessages, injections);
+  return JSON.parse(output.toString("utf8")) as WirePayload;
+}
+
+test("keeps four breakpoints when a system update trails the last user message", () => {
+  // A Pi system-prompt update recorded just before the newest user message
+  // becomes a trailing system message after Claude Code's marked last user.
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const canonical = [
+    { role: "user", content: [text("inspect")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "one" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "mcp__pi__read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "two" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t3", name: "mcp__pi__read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t3", content: "three" }] },
+    { role: "assistant", content: [text("done")] },
+    { role: "user", content: [text("follow up")] },
+  ];
+  const wire = structuredClone(canonical) as WireMessage[];
+  wire.splice(1, 0, { role: "system", content: [text("environment")] });
+  wire.at(-1)!.content = [text(account), { ...text("follow up"), cache_control: marker }];
+  const rewritten = rewritePayload(
+    {
+      tools: [{ name: "mcp__pi__read", input_schema: { type: "object" }, cache_control: marker }],
+      system: [
+        { type: "text", text: "identity", cache_control: marker },
+        { type: "text", text: "prompt", cache_control: marker },
+      ],
+      messages: wire,
+    },
+    framesFor(canonical),
+    [{ role: "system", content: [{ type: "text", text: "environment", cache_control: marker }] }],
+    [{ beforeAssistant: null, content: [text("system prompt section updated")] }],
+  );
+
+  assert.ok(count(rewritten) <= 4, `found ${count(rewritten)} cache_control markers`);
+  assert.equal(rewritten.messages.at(-1)?.role, "system");
+  assert.deepEqual((rewritten.messages.at(-1)?.content as Block[]).at(-1)?.cache_control, marker);
+  const users = rewritten.messages.filter((message) => message.role === "user");
+  assert.equal(count(users.at(-1)), 0);
+  assert.deepEqual(
+    withoutMarkers(rewritten.messages.filter((message) => message.role !== "system")),
+    canonical,
+  );
+});
+
+test("never emits more than four breakpoints across replay shapes", () => {
+  const marker = { type: "ephemeral", ttl: "1h" };
+  let checked = 0;
+  for (const userCount of [1, 2, 3, 5]) {
+    for (const nativeMarker of ["none", "last user", "trailing system", "both"]) {
+      for (const trailingInjection of [false, true]) {
+        for (const assistantInjection of [false, true]) {
+          for (const withInitial of [false, true]) {
+            for (const withInjections of [false, true]) {
+              for (const toolMarker of [false, true]) {
+                for (const systemMarkers of [1, 2]) {
+                  // Not constructible: no assistant to inject before, or
+                  // injections without an injections argument.
+                  if (assistantInjection && userCount < 2) continue;
+                  if (!withInjections && (trailingInjection || assistantInjection)) continue;
+
+                  const canonical: WireMessage[] = [{ role: "user", content: [text("inspect")] }];
+                  for (let turn = 1; turn < userCount; turn++) {
+                    const id = `t${turn}`;
+                    canonical.push(
+                      { role: "assistant", content: [{ type: "tool_use", id, name: "mcp__pi__read", input: {} }] },
+                      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: `result ${turn}` }] },
+                    );
+                  }
+                  const wire = structuredClone(canonical);
+                  wire.splice(1, 0, { role: "system", content: [text("environment")] });
+                  if (nativeMarker === "last user" || nativeMarker === "both") {
+                    const last = wire.findLast((message) => message.role === "user")!.content as Block[];
+                    last[last.length - 1] = { ...last.at(-1)!, cache_control: marker };
+                  }
+                  if (nativeMarker === "trailing system" || nativeMarker === "both") {
+                    wire.push({ role: "system", content: [{ ...text("token reminder"), cache_control: marker }] });
+                  }
+                  const injections = withInjections
+                    ? [
+                        ...(assistantInjection ? [{ beforeAssistant: 0, content: [text("tools changed")] }] : []),
+                        ...(trailingInjection ? [{ beforeAssistant: null, content: [text("prompt updated")] }] : []),
+                      ]
+                    : undefined;
+                  const system = [
+                    { type: "text", text: "identity", ...(systemMarkers === 2 ? { cache_control: marker } : {}) },
+                    { type: "text", text: "prompt", cache_control: marker },
+                  ];
+                  const shape = JSON.stringify({
+                    userCount,
+                    nativeMarker,
+                    trailingInjection,
+                    assistantInjection,
+                    withInitial,
+                    withInjections,
+                    toolMarker,
+                    systemMarkers,
+                  });
+
+                  const rewritten = rewritePayload(
+                    {
+                      tools: [
+                        { name: "mcp__pi__read", input_schema: { type: "object" }, ...(toolMarker ? { cache_control: marker } : {}) },
+                      ],
+                      system,
+                      messages: wire,
+                    },
+                    framesFor(canonical),
+                    withInitial ? [{ role: "system", content: [{ ...text("environment"), cache_control: marker }] }] : undefined,
+                    injections,
+                  );
+                  assert.ok(count(rewritten) <= 4, `${shape}: found ${count(rewritten)} cache_control markers`);
+                  if (withInitial || withInjections) {
+                    assert.deepEqual((rewritten.messages.at(-1)?.content as Block[]).at(-1)?.cache_control, marker, shape);
+                  }
+                  assert.deepEqual(
+                    withoutMarkers(rewritten.messages.filter((message) => message.role !== "system")),
+                    canonical,
+                    shape,
+                  );
+                  checked += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(checked, 576, "every constructible shape is checked");
 });
 
 const userFrame = (text: string) => ({
@@ -382,6 +685,8 @@ if (process.argv.includes("--system-prompt-file")) {
 if (process.cwd() !== process.env.EXPECTED_CWD) throw new Error(\`wrong cwd: \${process.cwd()}\`);
 if (process.env.CLAUDE_CODE_ENTRYPOINT !== "pi-agent") throw new Error(\`wrong entrypoint: \${process.env.CLAUDE_CODE_ENTRYPOINT}\`);
 if (process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS !== "1") throw new Error("file mentions enabled");
+if (process.env.CLAUDE_CODE_SILENT_TURN_REMINDER !== "off") throw new Error("silent turn reminder enabled");
+if (process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS !== "1") throw new Error("attachments enabled");
 if (process.env.PROCESS_LOG) appendFileSync(process.env.PROCESS_LOG, \`\${process.pid}\\n\`);
 const systemIndex = process.argv.indexOf("--system-prompt-file");
 if (systemIndex >= 0 && readFileSync(process.argv[systemIndex + 1], "utf8") !== process.env.EXPECTED_SYSTEM_PROMPT) {
@@ -552,7 +857,8 @@ for await (const line of input) {
           message: { role: "user", content: [{ type: "text", text: "one" }] },
           shouldQuery: false,
         },
-        { type: "assistant", message: { role: "assistant", content: first.message.content } },
+        // prepareFrames tags replayed turns with their model; that must not break continuation.
+        { type: "assistant", message: { role: "assistant", content: first.message.content, model: "opus" } },
         { type: "user", message: { role: "user", content: [{ type: "text", text: "two" }] } },
       ],
     });
@@ -800,4 +1106,23 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("waiting for a backed-up stdin leaves no listeners behind", async () => {
+  // A stream that reports backpressure on every write and drains when asked.
+  const stdin = new PassThrough({ highWaterMark: 1 });
+  const frame = { type: "user", message: { role: "user", content: "hi" } } as unknown as NativeFrame;
+  for (let i = 0; i < 20; i++) {
+    const written = writeFrame({ stdin } as never, frame);
+    stdin.read();
+    await written;
+  }
+  assert.equal(stdin.listenerCount("error"), 0);
+  assert.equal(stdin.listenerCount("drain"), 0);
+
+  // An error while waiting still rejects, and leaves nothing behind either.
+  const failing = writeFrame({ stdin } as never, frame);
+  stdin.emit("error", new Error("pipe closed"));
+  await assert.rejects(failing, /pipe closed/);
+  assert.equal(stdin.listenerCount("drain"), 0);
 });

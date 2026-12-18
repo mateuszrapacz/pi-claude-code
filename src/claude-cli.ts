@@ -588,6 +588,10 @@ function processEnvironment(
     DISABLE_FEEDBACK_COMMAND: "1",
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
     CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+    // Claude Code would otherwise add attachment notes (such as an "@-mentioned"
+    // notice for any @token) to its native system messages, which the relay
+    // records and replays.
+    CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
     // Claude Code would add these as reminders to user messages and tool
     // results. The relay also strips anything else it adds there.
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
@@ -596,6 +600,7 @@ function processEnvironment(
     DISABLE_AUTO_COMPACT: "1",
     DISABLE_COMPACT: "1",
     CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
+    CLAUDE_CODE_SILENT_TURN_REMINDER: "off",
     DISABLE_ERROR_REPORTING: "1",
   });
   // These flags also disable the feature flags that unlock Claude Code's served
@@ -610,13 +615,24 @@ function processEnvironment(
 }
 
 /** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
-async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
-  if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
+export async function writeFrame(child: Pick<ChildProcess, "stdin">, frame: NativeFrame): Promise<string> {
+  const stdin = child.stdin;
+  if (!stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
   const uuid = randomUUID();
-  if (!child.stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
+  if (!stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
+    // Whichever event fires first removes the other listener. Left behind, one
+    // listener per backed-up write builds up on a stdin that lives for the session.
     await new Promise<void>((resolve, reject) => {
-      child.stdin!.once("drain", resolve);
-      child.stdin!.once("error", reject);
+      const onDrain = () => {
+        stdin.off("error", onError);
+        resolve();
+      };
+      const onError = (error: Error) => {
+        stdin.off("drain", onDrain);
+        reject(error);
+      };
+      stdin.once("drain", onDrain);
+      stdin.once("error", onError);
     });
   }
   return uuid;
@@ -713,18 +729,50 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
-  if (userIndexes.length >= 3) {
-    // Claude permits four cache breakpoints. Its two system-prompt markers
-    // consume half of them, so once a prior queried user exists, move the
-    // native environment marker to that exact previous query boundary. This
-    // avoids relying on automatic lookback (notably unreliable with images).
-    for (const message of messages) {
-      if (message.role === "system") message.content = withoutCacheControl(message.content);
-    }
-    setCacheBreakpoint(messages[userIndexes.at(-2)!]!);
+  // Claude permits four cache breakpoints. Its system prompt and tools take
+  // two, so once a prior queried user exists, move the native environment
+  // marker to that exact previous query boundary. This avoids relying on
+  // automatic lookback (notably unreliable with images).
+  const boundary = userIndexes.length >= 3 ? userIndexes.at(-2)! : undefined;
+  const kept = new Set<number>(boundary === undefined ? [] : [boundary]);
+  if (boundary === undefined) {
+    for (let index = 1; messages[index]?.role === "system"; index++) kept.add(index);
   }
+  // Every other marker goes, e.g. Claude Code's on the last user message once
+  // a trailing system message follows it.
+  messages.forEach((message, index) => {
+    if (!kept.has(index)) message.content = withoutCacheControl(message.content);
+  });
+  if (boundary !== undefined) setCacheBreakpoint(messages[boundary]!);
   const final = messages.at(-1);
   if (final) setCacheBreakpoint(final);
+}
+
+const MAX_CACHE_BREAKPOINTS = 4;
+
+function countCacheControl(value: unknown): number {
+  if (Array.isArray(value)) return value.reduce((sum: number, child) => sum + countCacheControl(child), 0);
+  if (!value || typeof value !== "object") return 0;
+  return Object.entries(value).reduce(
+    (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : countCacheControl(child)),
+    0,
+  );
+}
+
+/**
+ * Last guard: more than four markers is a 400 that kills the turn, while a
+ * dropped marker only costs cache reuse. Drop message markers oldest first,
+ * keeping the final message's.
+ */
+function capCacheBreakpoints(payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] }): void {
+  const messages = payload.messages ?? [];
+  let total = countCacheControl([payload.tools, payload.system, messages]);
+  for (let index = 0; index < messages.length - 1 && total > MAX_CACHE_BREAKPOINTS; index++) {
+    const markers = countCacheControl(messages[index]);
+    if (!markers) continue;
+    messages[index] = withoutCacheControl(messages[index]) as NativeRequestMessage;
+    total -= markers;
+  }
 }
 
 type ContentBlock = Record<string, unknown>;
@@ -743,19 +791,50 @@ function isImageScaleNote(block: unknown): boolean {
   );
 }
 
+/** Claude Code's note in place of an image it removed to keep the request under its media limits. */
+function isMediaRemovedNote(block: unknown): boolean {
+  return (
+    isBlock(block) &&
+    block.type === "text" &&
+    typeof block.text === "string" &&
+    block.text.startsWith("[media removed: request limit.")
+  );
+}
+
+function countImages(blocks: unknown[]): number {
+  return blocks.filter((block) => isBlock(block) && block.type === "image").length;
+}
+
 /**
  * Rebuild native user content from Pi's canonical blocks. Claude Code adds
  * reminders (auto-memory, account context, attachments) to user messages and
  * appends them to tool-result text; none of that is Pi history. Canonical
  * blocks are matched in order to Claude Code's blocks by type, and anything
  * Claude Code added is dropped. Images are the exception: Claude Code may
- * downscale them and add a coordinate note, so its copies are kept.
+ * downscale them and add a coordinate note, so its copies are kept. In a long
+ * session it also removes the oldest images to fit its media limits; those
+ * stay removed (sending them back would only hit the same limit), along with
+ * the note Claude Code leaves in their place.
  */
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
-  for (const block of canonical) {
+  // Claude Code removes oldest first, so the missing images are the leading ones.
+  let removedImages = Math.max(0, countImages(canonical) - countImages(wire));
+  for (const [blockIndex, block] of canonical.entries()) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
+    // Claude Code drops empty text, such as the text of an image sent without a
+    // caption, so matching it would consume a later block it added instead.
+    if (block.type === "text" && block.text === "") continue;
+    if (block.type === "image" && removedImages > 0) {
+      removedImages -= 1;
+      const note = wire.findIndex((candidate, position) => position >= cursor && isMediaRemovedNote(candidate));
+      if (note >= 0) {
+        output.push(withoutCacheControl(wire[note]));
+        cursor = note + 1;
+      }
+      continue;
+    }
     const index = wire.findIndex(
       (candidate, position) =>
         position >= cursor &&
@@ -769,7 +848,11 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
-      if (isImageScaleNote(wire[cursor])) output.push(withoutCacheControl(wire[cursor++]));
+      // Pi writes its own note after images it resized; that note is canonical
+      // and is matched as ordinary text below, not taken as Claude Code's.
+      if (isImageScaleNote(wire[cursor]) && !isImageScaleNote(canonical[blockIndex + 1])) {
+        output.push(withoutCacheControl(wire[cursor++]));
+      }
     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
       output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
     } else {
@@ -856,9 +939,14 @@ export function rewriteInitialRequest(
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
+    tools?: unknown;
   };
   let messages = payload.messages;
   const first = messages?.[0];
+  // Claude Code sends a plain string when the prompt looks like a slash command ("/tmp/x.jpg ...").
+  if (first?.role === "user" && typeof first.content === "string") {
+    first.content = [{ type: "text", text: first.content }];
+  }
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
@@ -885,6 +973,7 @@ export function rewriteInitialRequest(
     normalizeLeadingSystemCache(payload.system);
   }
   if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  capCacheBreakpoints(payload);
 
   return Buffer.from(JSON.stringify(payload));
 }
@@ -917,7 +1006,8 @@ function frameHistoryHash(frames: NativeFrame[]): string {
   return digest(
     frames.map((frame) => ({
       type: frame.type,
-      message: frame.message,
+      // Allowlist: commit() builds its frame without the replay-only model tag; add new frame fields here too.
+      message: { role: frame.message.role, content: frame.message.content },
     })),
   );
 }

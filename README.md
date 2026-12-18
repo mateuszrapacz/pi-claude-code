@@ -25,7 +25,7 @@ execution. Claude Code only talks to the model. It never runs tools itself.
 
 ## Requirements
 
-- Pi
+- Pi 1.10.0 or newer
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code), installed and
   on your `PATH`:
 

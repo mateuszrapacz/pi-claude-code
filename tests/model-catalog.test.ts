@@ -4,6 +4,7 @@ import {
   CLAUDE_CODE_MODELS,
   modelFromDiscovery,
   nativeModel,
+  supportsDisabledThinking,
   supportsNativeToolChanges,
 } from "../src/model-catalog.ts";
 
@@ -12,19 +13,47 @@ test("fallback catalog matches Claude Code's selectable model families", () => {
     CLAUDE_CODE_MODELS.map((model) => model.id),
     [
       "default",
+      "claude-opus-5-6",
       "claude-opus-5-5",
       "claude-fable-5-1",
-      "claude-sonnet-5",
+      "claude-sonnet-5-6",
       "claude-haiku-4-5-20251001",
     ],
   );
   assert.equal(nativeModel("default"), "default");
-  assert.equal(nativeModel("claude-opus-5-5"), "opus[1m]");
-  assert.equal(nativeModel("claude-sonnet-5"), "sonnet");
+  assert.equal(nativeModel("claude-opus-5-6"), "opus");
+  assert.equal(nativeModel("claude-opus-5-5"), "claude-opus-5-5");
+  assert.equal(nativeModel("claude-sonnet-5-6"), "sonnet");
+  assert.equal(nativeModel("claude-sonnet-5"), "claude-sonnet-5");
   assert.equal(supportsNativeToolChanges("default"), true);
   assert.equal(supportsNativeToolChanges("claude-opus-5-5"), true);
   assert.equal(supportsNativeToolChanges("claude-fable-5-1"), true);
   assert.equal(supportsNativeToolChanges("claude-sonnet-5"), false);
+});
+
+test("describes the 5.6 models with their published limits and prices", () => {
+  const expected = [
+    ["opus", "claude-opus-5-6", "Claude Opus 5.6", { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }],
+    ["sonnet", "claude-sonnet-5-6", "Claude Sonnet 5.6", { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }],
+  ] as const;
+  for (const [value, resolvedModel, name, cost] of expected) {
+    const model = modelFromDiscovery({
+      value,
+      resolvedModel,
+      displayName: name,
+      description: "For complex work and everyday tasks",
+      supportsAdaptiveThinking: true,
+    });
+    assert.equal(model.id, resolvedModel);
+    assert.equal(model.name, name);
+    assert.deepEqual(model.cost, cost);
+    assert.equal(model.contextWindow, 500_000);
+    assert.equal(model.maxTokens, 128_000);
+    assert.deepEqual(model.promptCache, { short: 300, long: 3600 });
+    assert.equal(model.thinkingLevelMap?.off, null);
+    assert.equal(supportsDisabledThinking(model.id), false);
+    assert.equal(supportsNativeToolChanges(model.id), true);
+  }
 });
 
 test("maps discovered aliases to stable canonical Pi model ids", () => {

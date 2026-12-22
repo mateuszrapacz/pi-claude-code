@@ -18,40 +18,10 @@ export interface DiscoveredClaudeModel {
   supportsAutoMode?: boolean;
 }
 
-const CLAUDE_5_6_SHARED = {
-  api: "anthropic-messages",
-  provider: "anthropic",
-  baseUrl: "https://api.anthropic.com",
-  reasoning: true,
-  thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
-  input: ["text", "image"],
-  contextWindow: 1_000_000,
-  maxTokens: 128_000,
-  promptCache: { short: 300, long: 3600 },
-  compat: { supportsMidConvoToolChanges: true },
-} satisfies Partial<Model<"anthropic-messages">>;
-
-// shortcut: only for pi-ai versions without the 5.6 models, delete once the minimum pi-ai version has them.
-const CLAUDE_5_6_MODELS: Record<string, Model<"anthropic-messages">> = {
-  "claude-opus-5-6": {
-    ...CLAUDE_5_6_SHARED,
-    id: "claude-opus-5-6",
-    name: "Claude Opus 5.6",
-    cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
-  },
-  "claude-sonnet-5-6": {
-    ...CLAUDE_5_6_SHARED,
-    id: "claude-sonnet-5-6",
-    name: "Claude Sonnet 5.6",
-    cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
-  },
-};
-
 // Pi exposes providers/all to extensions, but not individual generated model files.
-const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = {
-  ...CLAUDE_5_6_MODELS,
-  ...Object.fromEntries(getBuiltinModels("anthropic").map((model) => [model.id, model])),
-};
+const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = Object.fromEntries(
+  getBuiltinModels("anthropic").map((model) => [model.id, model]),
+);
 const NATIVE_ROUTE_BY_ID = new Map<string, string>();
 const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();

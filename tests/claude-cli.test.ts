@@ -110,6 +110,116 @@ test("stabilizes Claude Code's native replay reminders and cache breakpoint", ()
   assert.deepEqual((rewritten.at(-1)?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral", ttl: "1h" });
 });
 
+test("keeps the prefix stable when the date reminder sits mid-history", () => {
+  const environment = { role: "system", content: "environment reminder\nToday's date is 2026-11-08." };
+  const date = { role: "system", content: "Today's date is 2026-11-08." };
+  const inspect = { role: "user", content: [text("inspect")] };
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] };
+  const result = { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "result" }] };
+  const reply = { role: "assistant", content: [text("done")] };
+  const thanks = { role: "user", content: [text("thanks")] };
+  const ok = { role: "assistant", content: [text("ok")] };
+  const next = { role: "user", content: [text("next")] };
+
+  // Claude Code appended the date after the tool result, and the process kept it there.
+  const first = rewrite(
+    [inspect, environment, call, result, date, reply, thanks],
+    framesFor([inspect, call, result, reply, thanks]),
+    [environment],
+  );
+  // A later fresh replay of the same history has no date at that position.
+  const second = rewrite(
+    [inspect, environment, call, result, reply, thanks, ok, next],
+    framesFor([inspect, call, result, reply, thanks, ok, next]),
+    [environment],
+  );
+
+  assert.deepEqual(withoutMarkers(second.slice(0, first.length)), withoutMarkers(first));
+});
+
+test("drops a repeated date reminder without captured system messages", () => {
+  const canonical = [
+    { role: "user", content: [text("inspect")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "result" }] },
+    { role: "assistant", content: [text("done")] },
+  ];
+  const wire = [
+    canonical[0]!,
+    { role: "system", content: "environment reminder\nToday's date is 2026-11-08." },
+    canonical[1]!,
+    canonical[2]!,
+    { role: "system", content: "Today's date is 2026-11-08." },
+    canonical[3]!,
+  ];
+  const rewritten = rewrite(wire, framesFor(canonical));
+  assert.deepEqual(
+    rewritten.map((message) => message.role),
+    ["user", "system", "assistant", "user", "assistant"],
+  );
+});
+
+test("moves a new date reminder to the end so warm and fresh turns share a prefix", () => {
+  const environment = { role: "system", content: "environment reminder\nToday's date is 2026-11-25." };
+  const date = { role: "system", content: "Today's date is 2026-11-26." };
+  const first = { role: "user", content: [text("first")] };
+  const answer = { role: "assistant", content: [text("answer")] };
+  const second = { role: "user", content: [text("second")] };
+  const reply = { role: "assistant", content: [text("reply")] };
+  const third = { role: "user", content: [text("third")] };
+  const history = [first, answer, second, reply, third];
+
+  // The first turn after midnight: Claude Code appends the new date.
+  const before = rewrite([first, environment, answer, second, date], framesFor([first, answer, second]), [environment]);
+  // A warm process keeps the reminder where that turn ended; a fresh one appends it again.
+  const warm = rewrite([first, environment, answer, second, date, reply, third], framesFor(history), [environment]);
+  const fresh = rewrite([first, environment, answer, second, reply, third, date], framesFor(history), [environment]);
+
+  assert.deepEqual(warm, fresh);
+  assert.deepEqual(withoutMarkers(warm.at(-1)), date);
+  assert.deepEqual(withoutMarkers(warm.slice(0, before.length - 1)), withoutMarkers(before.slice(0, -1)));
+
+  // The previous turn cached up to its last user message, which this turn marks too.
+  const marked = (messages: WireMessage[]) =>
+    messages.flatMap((message, index) =>
+      Array.isArray(message.content) && message.content.some((block: Block) => block.cache_control) ? [index] : [],
+    );
+  assert.deepEqual(marked(before), [3]);
+  assert.deepEqual(marked(warm), [3, 5]);
+});
+
+test("keeps only the newest date reminder and the rest of its system message", () => {
+  const environment = { role: "system", content: "environment reminder\nToday's date is 2026-11-25." };
+  const canonical = [
+    { role: "user", content: [text("first")] },
+    { role: "assistant", content: [text("answer")] },
+    { role: "user", content: [text("second")] },
+    { role: "assistant", content: [text("reply")] },
+    { role: "user", content: [text("third")] },
+  ];
+  const wire = [
+    canonical[0]!,
+    environment,
+    canonical[1]!,
+    canonical[2]!,
+    { role: "system", content: [text("Today's date is 2026-11-26."), text("parallel tool nudge")] },
+    canonical[3]!,
+    canonical[4]!,
+    { role: "system", content: "Today's date is 2026-11-27." },
+  ];
+
+  assert.deepEqual(withoutMarkers(rewrite(wire, framesFor(canonical), [environment])), [
+    canonical[0],
+    environment,
+    canonical[1],
+    canonical[2],
+    { role: "system", content: [text("parallel tool nudge")] },
+    canonical[3],
+    canonical[4],
+    { role: "system", content: "Today's date is 2026-11-27." },
+  ]);
+});
+
 test("strips reminders when the first user message carries none (issue #27)", () => {
   const canonical = [
     { role: "user", content: [text("inspect")] },
@@ -446,8 +556,12 @@ test("injects native system history at assistant boundaries", () => {
     ttl: "1h",
   });
   assert.deepEqual(
-    (rewritten.messages.at(-1)?.content as Array<Record<string, unknown>>).at(-1)?.cache_control,
+    (rewritten.messages[4]?.content as Array<Record<string, unknown>>).at(-1)?.cache_control,
     { type: "ephemeral", ttl: "1h" },
+  );
+  assert.equal(
+    (rewritten.messages.at(-1)?.content as Array<Record<string, unknown>>).at(-1)?.cache_control,
+    undefined,
   );
 });
 
@@ -485,9 +599,12 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
     ).toString("utf8"),
   );
   assert.ok(count(rewritten) <= 4, `found ${count(rewritten)} cache_control markers`);
-  const final = rewritten.messages.at(-1).content as Array<Record<string, unknown>>;
-  assert.equal(final[0]?.cache_control, undefined);
-  assert.deepEqual(final.at(-1)?.cache_control, marker);
+  const trailing = rewritten.messages.at(-1).content as Array<Record<string, unknown>>;
+  assert.deepEqual(
+    trailing.map((block) => block.cache_control),
+    [undefined, undefined],
+  );
+  assert.deepEqual((rewritten.messages[3].content as Array<Record<string, unknown>>).at(-1)?.cache_control, marker);
 });
 
 type WirePayload = { tools?: Block[]; system?: Block[]; messages: WireMessage[] };
@@ -536,9 +653,9 @@ test("keeps four breakpoints when a system update trails the last user message",
 
   assert.ok(count(rewritten) <= 4, `found ${count(rewritten)} cache_control markers`);
   assert.equal(rewritten.messages.at(-1)?.role, "system");
-  assert.deepEqual((rewritten.messages.at(-1)?.content as Block[]).at(-1)?.cache_control, marker);
+  assert.equal(count(rewritten.messages.at(-1)), 0);
   const users = rewritten.messages.filter((message) => message.role === "user");
-  assert.equal(count(users.at(-1)), 0);
+  assert.deepEqual((users.at(-1)?.content as Block[]).at(-1)?.cache_control, marker);
   assert.deepEqual(
     withoutMarkers(rewritten.messages.filter((message) => message.role !== "system")),
     canonical,
@@ -613,7 +730,8 @@ test("never emits more than four breakpoints across replay shapes", () => {
                   );
                   assert.ok(count(rewritten) <= 4, `${shape}: found ${count(rewritten)} cache_control markers`);
                   if (withInitial || withInjections) {
-                    assert.deepEqual((rewritten.messages.at(-1)?.content as Block[]).at(-1)?.cache_control, marker, shape);
+                    const newest = rewritten.messages.findLast((message) => message.role !== "system");
+                    assert.deepEqual((newest?.content as Block[]).at(-1)?.cache_control, marker, shape);
                   }
                   assert.deepEqual(
                     withoutMarkers(rewritten.messages.filter((message) => message.role !== "system")),
@@ -631,6 +749,58 @@ test("never emits more than four breakpoints across replay shapes", () => {
   }
   assert.equal(checked, 576, "every constructible shape is checked");
 });
+
+test("keeps four breakpoints when a system update follows Claude Code's marked user message", () => {
+  // Seen live 2026-11-07: Pi's mid-session "Updated system prompt section" arrives as a
+  // trailing system message after the newest user message, which Claude Code had
+  // already marked. That marker plus the final and previous-query markers made five
+  // ("A maximum of 4 blocks with cache_control may be provided. Found 5.").
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const body = {
+    system: [
+      { type: "text", text: "billing" },
+      { type: "text", text: "identity", cache_control: marker },
+      { type: "text", text: "prompt", cache_control: marker },
+    ],
+    tools: [{ name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: marker }],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "one" }] },
+      { role: "system", content: [{ type: "text", text: "environment" }] },
+      { role: "assistant", content: [{ type: "text", text: "a1" }] },
+      { role: "user", content: [{ type: "text", text: "two" }] },
+      { role: "assistant", content: [{ type: "text", text: "a2" }] },
+      { role: "user", content: [{ type: "text", text: "three", cache_control: marker }] },
+      { role: "system", content: [{ type: "text", text: "Updated system prompt section" }] },
+    ],
+  };
+  const rewritten = JSON.parse(
+    rewriteInitialRequest(
+      Buffer.from(JSON.stringify(body)),
+      framesFor(body.messages),
+      [{ role: "system", content: [{ type: "text", text: "environment", cache_control: marker }] }],
+      [{ beforeAssistant: null, content: [{ type: "text", text: "Updated system prompt section" }] }],
+    ).toString("utf8"),
+  );
+  const count = (value: unknown): number =>
+    Array.isArray(value)
+      ? value.reduce((sum: number, child) => sum + count(child), 0)
+      : value && typeof value === "object"
+        ? Object.entries(value).reduce(
+            (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : count(child)),
+            0,
+          )
+        : 0;
+  assert.equal(count(rewritten), 4);
+  // The previous query ("two") and the final message keep the conversation markers.
+  const messages = rewritten.messages as Array<{ role: string; content: unknown }>;
+  const marked = messages.flatMap((message, index) => (count(message.content) ? [index] : []));
+  // #35: the final breakpoint sits on the newest non-system message ("three").
+  assert.deepEqual(marked, [messages.findIndex((message) => contentHas(message, "two")), messages.findIndex((message) => contentHas(message, "three"))]);
+});
+
+function contentHas(message: { content: unknown }, text: string): boolean {
+  return Array.isArray(message.content) && message.content.some((block) => (block as Block).text === text);
+}
 
 const userFrame = (text: string) => ({
   type: "user" as const,
@@ -1125,4 +1295,64 @@ test("waiting for a backed-up stdin leaves no listeners behind", async () => {
   stdin.emit("error", new Error("pipe closed"));
   await assert.rejects(failing, /pipe closed/);
   assert.equal(stdin.listenerCount("drain"), 0);
+});
+
+
+test("keeps four breakpoints when Pi history follows Claude Code's marked system tail", () => {
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const canonical = [
+    { role: "user", content: [text("q0")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: { cache_control: "no-store" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "r" }] },
+  ];
+  const body = {
+    system: [text("billing"), { ...text("identity"), cache_control: marker }, { ...text("prompt"), cache_control: marker }],
+    tools: [{ name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: marker }],
+    messages: [
+      canonical[0],
+      { role: "system", content: [{ ...text("environment"), cache_control: marker }] },
+      canonical[1],
+      canonical[2],
+      { role: "system", content: [{ ...text("date"), cache_control: marker }, text("nudge")] },
+    ],
+  };
+  const out = JSON.parse(
+    rewriteInitialRequest(Buffer.from(JSON.stringify(body)), framesFor(canonical), undefined, [
+      { beforeAssistant: null, content: [text("Updated system prompt section")] },
+    ]).toString("utf8"),
+  ) as { messages: Array<{ role: string; content: Block[] }> };
+  const markers = JSON.stringify(out).split('"cache_control":{').length - 1;
+  assert.ok(markers <= 4, `found ${markers} cache_control markers`);
+  assert.ok(out.messages[1]!.content[0]!.cache_control, "environment keeps its marker");
+  // #35: the final breakpoint sits on the newest non-system message, not a trailing system message.
+  assert.ok(out.messages.findLast((message) => message.role !== "system")!.content.at(-1)!.cache_control, "newest non-system message is marked");
+  const call = out.messages.find((message) => message.role === "assistant")!.content[0] as { input: Block };
+  assert.deepEqual(call.input, { cache_control: "no-store" }, "a tool argument named cache_control is kept");
+});
+
+test("reports a transient upstream stream error as retryable and keeps others non-retryable", async () => {
+  // Anthropic answers 200, starts streaming, then sends an error event instead of message_stop.
+  const streamError = (type: string, message: string) =>
+    failingUpstreamTurn(async (request, response) => {
+      for await (const _chunk of request);
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const usage = { input_tokens: 2, output_tokens: 0 };
+      response.write(
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } })}\n\n`,
+      );
+      response.end(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n`);
+    });
+
+  const apiError = await streamError("api_error", "Unable to complete this request right now. Please try again.");
+  assert.match(apiError.message, /upstream server error \(status 200, capture incomplete/);
+  assert.match(apiError.message, /upstream said: api_error: Unable to complete this request/);
+  assert.equal(apiError.retryable, true);
+
+  const overloaded = await streamError("overloaded_error", "Overloaded");
+  assert.match(overloaded.message, /upstream server error \(status 200/);
+  assert.equal(overloaded.retryable, true);
+
+  const invalid = await streamError("invalid_request_error", "bad request");
+  assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 200.*upstream said: invalid_request_error: bad request/);
+  assert.equal(invalid.retryable, false);
 });

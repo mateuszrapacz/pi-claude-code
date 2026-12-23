@@ -638,6 +638,12 @@ export async function writeFrame(child: Pick<ChildProcess, "stdin">, frame: Nati
   return uuid;
 }
 
+/**
+ * Anthropic error types that stand for a server-side failure (HTTP 500 and 529).
+ * Sent as an error event inside a 200 stream, they are as transient as the status.
+ */
+const SERVER_STREAM_ERROR_TYPES = new Set(["api_error", "overloaded_error"]);
+
 /** True when the result names user messages and this turn's frame is not one of them. */
 function resultIsForAnotherMessage(result: NativeResult, uuid: string): boolean {
   const ids = result.user_message_uuids;
@@ -726,53 +732,63 @@ function setCacheBreakpoint(message: NativeRequestMessage): void {
 }
 
 function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
+  // This function owns the conversation breakpoints. Claude Code marks its newest
+  // user message; when a system message follows it (Pi's mid-session prompt update,
+  // a tool change), keeping that marker next to the final and previous-query ones
+  // made five markers and a 400 ("A maximum of 4 blocks with cache_control").
+  // The same goes for Claude Code's own marked system tail (date reminder) once Pi's
+  // system history follows it. Only the environment message (index 1) keeps its marker.
+  messages.forEach((message, index) => {
+    const environment = message.role === "system" && index === 1 && index < messages.length - 1;
+    if (environment || !Array.isArray(message.content)) return;
+    // Block level only: a cache_control key inside a tool call's input is the model's own data.
+    for (const block of message.content) {
+      if (block && typeof block === "object") delete (block as Record<string, unknown>).cache_control;
+    }
+  });
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
-  // Claude permits four cache breakpoints. Its system prompt and tools take
-  // two, so once a prior queried user exists, move the native environment
-  // marker to that exact previous query boundary. This avoids relying on
-  // automatic lookback (notably unreliable with images).
-  const boundary = userIndexes.length >= 3 ? userIndexes.at(-2)! : undefined;
-  const kept = new Set<number>(boundary === undefined ? [] : [boundary]);
-  if (boundary === undefined) {
-    for (let index = 1; messages[index]?.role === "system"; index++) kept.add(index);
+  if (userIndexes.length >= 3) {
+    // Claude permits four cache breakpoints. Its two system-prompt markers
+    // consume half of them, so once a prior queried user exists, move the
+    // native environment marker to that exact previous query boundary. This
+    // avoids relying on automatic lookback (notably unreliable with images).
+    for (const message of messages) {
+      if (message.role === "system") message.content = withoutCacheControl(message.content);
+    }
+    setCacheBreakpoint(messages[userIndexes.at(-2)!]!);
   }
-  // Every other marker goes, e.g. Claude Code's on the last user message once
-  // a trailing system message follows it.
-  messages.forEach((message, index) => {
-    if (!kept.has(index)) message.content = withoutCacheControl(message.content);
-  });
-  if (boundary !== undefined) setCacheBreakpoint(messages[boundary]!);
-  const final = messages.at(-1);
-  if (final) setCacheBreakpoint(final);
+
+  // The final breakpoint goes on the newest non-system message. A date reminder
+  // after it moves to the new end on the next turn, so a breakpoint on it would
+  // cache a prefix that the next turn cannot read.
+  const finalIndex = messages.findLastIndex((message) => message.role !== "system");
+  for (const message of messages.slice(finalIndex + 1)) {
+    message.content = withoutCacheControl(message.content);
+  }
+
+  if (finalIndex >= 0) {
+    setCacheBreakpoint(messages[finalIndex]!);
+  }
 }
 
 const MAX_CACHE_BREAKPOINTS = 4;
 
-function countCacheControl(value: unknown): number {
-  if (Array.isArray(value)) return value.reduce((sum: number, child) => sum + countCacheControl(child), 0);
-  if (!value || typeof value !== "object") return 0;
-  return Object.entries(value).reduce(
-    (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : countCacheControl(child)),
-    0,
-  );
+/** Blocks that carry a breakpoint. A cache_control key inside a tool call's input is the model's own data. */
+function markedBlocks(blocks: unknown): ContentBlock[] {
+  return Array.isArray(blocks) ? blocks.filter((block) => isBlock(block) && block.cache_control) : [];
 }
 
 /**
  * Last guard: more than four markers is a 400 that kills the turn, while a
- * dropped marker only costs cache reuse. Drop message markers oldest first,
- * keeping the final message's.
+ * dropped marker only costs cache reuse. Drop message markers oldest first.
  */
 function capCacheBreakpoints(payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] }): void {
-  const messages = payload.messages ?? [];
-  let total = countCacheControl([payload.tools, payload.system, messages]);
-  for (let index = 0; index < messages.length - 1 && total > MAX_CACHE_BREAKPOINTS; index++) {
-    const markers = countCacheControl(messages[index]);
-    if (!markers) continue;
-    messages[index] = withoutCacheControl(messages[index]) as NativeRequestMessage;
-    total -= markers;
-  }
+  const marked = (payload.messages ?? []).flatMap((message) => markedBlocks(message.content));
+  const excess =
+    markedBlocks(payload.tools).length + markedBlocks(payload.system).length + marked.length - MAX_CACHE_BREAKPOINTS;
+  for (const block of marked.slice(0, Math.max(0, excess))) delete block.cache_control;
 }
 
 type ContentBlock = Record<string, unknown>;
@@ -930,6 +946,91 @@ function normalizeLeadingSystemCache(system: unknown): void {
   }
 }
 
+/** Index after the system messages that follow the first user message. */
+function leadingSystemEnd(messages: NativeRequestMessage[]): number {
+  let end = 1;
+  while (messages[end]?.role === "system") end += 1;
+
+  return end;
+}
+
+/** The text of the system messages that follow the first user message. */
+function leadingSystemText(messages: NativeRequestMessage[]): string {
+  return messages
+    .slice(1, leadingSystemEnd(messages))
+    .map((message) => contentText(message.content))
+    .join("\n");
+}
+
+/**
+ * Drop later system messages that only repeat the leading ones. Claude Code
+ * appends a date reminder after the newest message when it replays a history,
+ * but a warm process does not have it at that position. Kept anywhere past the
+ * leading block, the copy changes the request prefix between turns and the
+ * prompt cache misses. The leading environment message already carries it.
+ */
+function withoutRepeatedSystemMessages(messages: NativeRequestMessage[]): NativeRequestMessage[] {
+  const leadingEnd = leadingSystemEnd(messages);
+  const leadingText = leadingSystemText(messages);
+
+  return messages.filter((message, index) => {
+    if (index < leadingEnd || message.role !== "system") {
+      return true;
+    }
+
+    const text = contentText(message.content);
+
+    return !text || !leadingText.includes(text);
+  });
+}
+
+const DATE_REMINDER = /^Today's date is \d{4}-\d{2}-\d{2}\.$/u;
+
+/** The text of a block that holds only Claude Code's date reminder. */
+function dateReminderText(block: unknown): string | undefined {
+  const text = isBlock(block) && block.type === "text" && typeof block.text === "string" ? block.text.trim() : "";
+
+  return DATE_REMINDER.test(text) ? text : undefined;
+}
+
+/**
+ * Move Claude Code's newest date reminder to the end of the request. After the
+ * date changes, the reminder no longer repeats the leading block, and a warm
+ * process keeps it where its previous request ended while a fresh one appends
+ * it after the newest message. At the end, after the final cache breakpoint,
+ * both layouts share the prefix and the model still learns the new date.
+ * Older date reminders past the leading block, and one that repeats the
+ * leading block, are dropped.
+ */
+function withDateReminderAtEnd(messages: NativeRequestMessage[]): NativeRequestMessage[] {
+  const leadingEnd = leadingSystemEnd(messages);
+  const dates: string[] = [];
+  const output = messages.flatMap((message, index) => {
+    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+
+    if (index < leadingEnd || message.role !== "system" || !Array.isArray(blocks)) {
+      return [message];
+    }
+
+    const rest = blocks.filter((block) => dateReminderText(block) === undefined);
+    dates.push(...blocks.map(dateReminderText).filter((date) => date !== undefined));
+
+    if (rest.length === blocks.length) {
+      return [message];
+    }
+
+    return rest.length ? [{ ...message, content: rest }] : [];
+  });
+
+  const newest = dates.at(-1);
+
+  if (!newest || leadingSystemText(messages).includes(newest)) {
+    return output;
+  }
+
+  return [...output, { role: "system", content: newest }];
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -956,15 +1057,10 @@ export function rewriteInitialRequest(
     let systemEnd = 1;
     while (messages[systemEnd]?.role === "system") systemEnd += 1;
     messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
-
-    const initialText = initialSystemMessages
-      .map((message) => contentText((message as NativeRequestMessage).content))
-      .join("\n");
-    while (messages.at(-1)?.role === "system") {
-      const trailingText = contentText(messages.at(-1)?.content);
-      if (!trailingText || !initialText.includes(trailingText)) break;
-      messages.pop();
-    }
+  }
+  if (messages) {
+    messages = withDateReminderAtEnd(withoutRepeatedSystemMessages(messages));
+    payload.messages = messages;
   }
 
   if (nativeSystemInjections) {
@@ -1290,8 +1386,13 @@ class ClaudeProcess {
             // The connection to Anthropic failed before any response status.
             throw new Error(`Claude Code upstream connection lost before a response (${detail})`);
           }
-          if (this.relay.status !== undefined && this.relay.status >= 500) {
-            // 5xx such as 529 (overloaded) are transient regardless of the body.
+          const streamErrorType = this.relay.capture.errorType;
+          if (
+            (this.relay.status !== undefined && this.relay.status >= 500) ||
+            (streamErrorType !== undefined && SERVER_STREAM_ERROR_TYPES.has(streamErrorType))
+          ) {
+            // 5xx such as 529 (overloaded) are transient regardless of the body, and so
+            // is the same failure reported as an error event in a 200 stream.
             throw new Error(`Claude Code upstream server error (${detail})`);
           }
           throw new Error(`Incomplete Claude Code upstream response (${detail})`);

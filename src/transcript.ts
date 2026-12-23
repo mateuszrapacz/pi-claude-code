@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   getDeclaredTools,
   getInitialSystemMessage,
@@ -11,7 +12,6 @@ import {
   type SystemMessage,
   type TextContent,
   type Tool,
-  type ToolCall,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
@@ -59,18 +59,77 @@ function nativeToolUseId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
+/**
+ * Like pi-ai's transformMessages: skip aborted or errored assistant turns and
+ * their results, and answer any tool call left without a result.
+ */
+function pairToolCalls(messages: Message[]): Message[] {
+  const output: Message[] = [];
+  const pending = new Map<string, string>();
+  const close = () => {
+    for (const [id, name] of pending) {
+      output.push({
+        role: "toolResult",
+        toolCallId: id,
+        toolName: name,
+        content: [{ type: "text", text: "No result provided" }],
+        isError: true,
+        timestamp: Date.now(),
+      });
+    }
+    pending.clear();
+  };
+  for (const message of messages) {
+    if (message.role === "toolResult") {
+      if (pending.delete(message.toolCallId)) output.push(message);
+      continue;
+    }
+    if (message.role !== "system") close();
+    if (message.role === "assistant") {
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      for (const block of message.content) if (block.type === "toolCall") pending.set(block.id, block.name);
+    }
+    output.push(message);
+  }
+  close();
+  return output;
+}
+
+// Use the same short name in the inventory and replay, independent of tool order.
+function wireToolName(name: string): string {
+  if (/^[A-Za-z0-9_-]{1,50}$/u.test(name)) return name;
+  const digest = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return `${name.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 41)}_${digest}`;
+}
+
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
-  const normalized = messages.map((message): Message => {
+  return pairToolCalls(messages).map((message) => {
     if (message.role === "toolResult") {
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
     }
-    if (
-      message.role !== "assistant" ||
-      (message.provider === model.provider && message.api === model.api && message.model === model.id)
-    ) {
+    if (message.role !== "assistant") return message;
+    toolCallIds.clear();
+    if (message.provider === model.provider && message.api === model.api && message.model === model.id) {
       return message;
+    }
+    // Reserve original IDs first so a normalized call cannot take a later
+    // sibling's valid ID. Result order need not match call order.
+    const used = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
+    let suffix = 0;
+    function distinctToolUseId(raw: string): string {
+      const mapped = toolCallIds.get(raw);
+      if (mapped !== undefined) return mapped;
+      const base = nativeToolUseId(raw);
+      let id = base;
+      while (id !== raw && used.has(id)) {
+        const tail = `_${++suffix}`;
+        id = base.slice(0, 64 - tail.length) + tail;
+      }
+      used.add(id);
+      toolCallIds.set(raw, id);
+      return id;
     }
     return {
       ...message,
@@ -80,73 +139,12 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
         // for their own model, and replaying it as text reads as visible reply.
         if (block.type === "thinking") return [];
         if (block.type === "text") return [{ type: "text", text: block.text }];
-        const id = nativeToolUseId(block.id);
-        toolCallIds.set(block.id, id);
+        const id = distinctToolUseId(block.id);
         const { thoughtSignature, ...toolCall } = block;
         return [{ ...toolCall, id }];
       }),
     };
   });
-  return answerOrphanedToolCalls(normalized);
-}
-
-// Copied from pi-ai's transformMessages (dist/api/transform-messages.js).
-function answerOrphanedToolCalls(transformed: Message[]): Message[] {
-  const result: Message[] = [];
-  let pendingToolCalls: ToolCall[] = [];
-  let existingToolResultIds = new Set<string>();
-  const heldSystemMessages: Message[] = [];
-  const closePendingToolCalls = () => {
-    if (pendingToolCalls.length > 0) {
-      for (const tc of pendingToolCalls) {
-        if (!existingToolResultIds.has(tc.id)) {
-          result.push({
-            role: "toolResult",
-            toolCallId: tc.id,
-            toolName: tc.name,
-            content: [{ type: "text", text: "No result provided" }],
-            isError: true,
-            timestamp: Date.now(),
-          });
-        }
-      }
-      pendingToolCalls = [];
-      existingToolResultIds = new Set();
-    }
-    result.push(...heldSystemMessages);
-    heldSystemMessages.length = 0;
-  };
-  for (let i = 0; i < transformed.length; i++) {
-    const msg = transformed[i]!;
-    if (msg.role === "assistant") {
-      closePendingToolCalls();
-      if (msg.stopReason === "error" || msg.stopReason === "aborted") {
-        continue;
-      }
-      const toolCalls = msg.content.filter((b): b is ToolCall => b.type === "toolCall");
-      if (toolCalls.length > 0) {
-        pendingToolCalls = toolCalls;
-        existingToolResultIds = new Set();
-      }
-      result.push(msg);
-    } else if (msg.role === "toolResult") {
-      existingToolResultIds.add(msg.toolCallId);
-      result.push(msg);
-    } else if (msg.role === "system") {
-      if (pendingToolCalls.length > 0) {
-        heldSystemMessages.push(msg);
-      } else {
-        result.push(msg);
-      }
-    } else if (msg.role === "user") {
-      closePendingToolCalls();
-      result.push(msg);
-    } else {
-      result.push(msg);
-    }
-  }
-  closePendingToolCalls();
-  return result;
 }
 
 function clone<T>(value: T): T {
@@ -211,8 +209,8 @@ function userContent(content: string | (TextContent | ImageContent)[]): unknown[
 
 function toolResultContent(message: ToolResultMessage): string | unknown[] {
   const hasImages = message.content.some((block) => block.type === "image");
-  // Claude Code drops images from error results and merges their text, so a
-  // canonical copy with images could never be matched against its request.
+  // Claude Code flattens an error tool result to one text string and drops its
+  // images, so Pi's blocks would no longer line up with the request it sends.
   if (!hasImages || message.isError) {
     return sanitizeSurrogates(
       message.content
@@ -245,7 +243,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
       blocks.push({
         type: "tool_use",
         id: block.id,
-        name: `${TOOL_PREFIX}${block.name}`,
+        name: `${TOOL_PREFIX}${wireToolName(block.name)}`,
         input: clone(block.arguments) as Record<string, unknown>,
       });
     }
@@ -367,26 +365,26 @@ export interface ToolManifestEntry {
 export function prepareTools(tools: Tool[]): {
   manifest: ToolManifestEntry[];
   nativeTools: Array<Record<string, unknown>>;
-  names: Set<string>;
+  /** Claude Code wire name (without `TOOL_PREFIX`) to the Pi tool name. */
+  piNames: Map<string, string>;
 } {
-  const names = new Set<string>();
+  const piNames = new Map<string, string>();
   const manifest: ToolManifestEntry[] = [];
   const nativeTools: Array<Record<string, unknown>> = [];
 
   for (const tool of tools) {
-    if (!/^[A-Za-z0-9_-]{1,50}$/u.test(tool.name) || names.has(tool.name)) {
-      throw new Error("Claude Code tool names must be unique ASCII identifiers of at most 50 characters");
-    }
-    names.add(tool.name);
+    const wireName = wireToolName(tool.name);
+    if (piNames.has(wireName)) throw new Error(`Duplicate Claude Code tool name: ${wireName}`);
+    piNames.set(wireName, tool.name);
     const schema = normalizeInputSchema(tool.parameters);
-    manifest.push({ name: tool.name, description: tool.description, inputSchema: schema });
+    manifest.push({ name: wireName, description: tool.description, inputSchema: schema });
     nativeTools.push({
-      name: `${TOOL_PREFIX}${tool.name}`,
+      name: `${TOOL_PREFIX}${wireName}`,
       description: tool.description,
       input_schema: schema,
     });
   }
-  return { manifest, nativeTools, names };
+  return { manifest, nativeTools, piNames };
 }
 
 function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknown>> {
@@ -396,13 +394,13 @@ function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknow
   for (const tool of message.toolsRemoved ?? []) {
     blocks.push({
       type: "tool_removal",
-      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${tool.name}` },
+      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${wireToolName(tool.name)}` },
     });
   }
   for (const tool of message.toolsAdded ?? []) {
     blocks.push({
       type: "tool_addition",
-      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${tool.name}` },
+      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${wireToolName(tool.name)}` },
     });
   }
   return blocks;
@@ -422,9 +420,9 @@ export function prepareNativeTranscript(
 
   const declared = getDeclaredTools(messages);
   const prepared = prepareTools(declared);
-  const nativeByName = new Map(
-    prepared.nativeTools.map((tool) => [String(tool.name).slice(TOOL_PREFIX.length), tool]),
-  );
+  // Keyed by Pi name: tool changes and replayed calls carry Pi names, while the
+  // wire name may be an alias.
+  const nativeByName = new Map(declared.map((tool, index) => [tool.name, prepared.nativeTools[index]!]));
   const initialNames = new Set(initialTools.map((tool) => tool.name));
   const initialNative = initialTools.map((tool) => structuredClone(nativeByName.get(tool.name)!));
   initialNative.at(-1)!.cache_control = { type: "ephemeral", ttl: "1h" };
